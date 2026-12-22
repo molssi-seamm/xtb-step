@@ -26,7 +26,19 @@ Units: MDI and tblite.interface both use Bohr / Hartree, so coordinates,
 lattice, energy, gradient and virial pass through without conversion.
 
 Threads: honors OMP_NUM_THREADS / MKL_NUM_THREADS from the environment (the
-LAMMPS step sets these from the [xtb-step] seamm.ini config).
+LAMMPS step sets these from the [xtb-step] seamm.ini config). OpenBLAS is kept to
+one thread (OPENBLAS_NUM_THREADS=1, unless set): tblite's own OpenMP threads are the
+parallelism, and an OpenBLAS built with pthreads otherwise starts as many threads
+again inside them, which fight for the cores. On a 4-core Slurm allocation that
+made 3-thread GFN2 gradients 20x slower than 1 thread (63 atoms, 0.58 vs 0.03 s;
+SEAMM Design 2026-12-21). And each OpenMP thread gets a 1 GB stack (OMP_STACKSIZE,
+unless set): with the default, 4 threads crashed (SIGSEGV) at 648 atoms.
+
+Finite-difference Hessian: the custom <FD_HESSIAN command computes the central-
+difference Hessian of the gradient here, in the engine, each displaced point's SCF
+started from the reference structure's, so the driver needs one command instead of
+two or three per point (>FD_DELTA sets the displacement, <FD_ENERGIES gives the
+points' energies, for the driver's checks).
 
 Logging: --log-level INFO (default) is terse -- lifecycle plus one energy line
 per step; DEBUG adds every MDI command. tblite's own output is controlled
@@ -36,9 +48,14 @@ separately by --verbosity (default silent).
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 import numpy as np
+
+# Before tblite (and so OpenBLAS and OpenMP) is loaded; see "Threads" above
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_STACKSIZE", "1G")
 
 # The settings record (data/tblite_settings.py, beside this script)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -121,7 +138,7 @@ RETRIES = (
 DEFAULTS = (250, 0.4, 0)
 
 
-def singlepoint(calc, previous):
+def singlepoint(calc, previous, copy=False):
     """Run the SCF, retrying one that does not converge.
 
     Parameters
@@ -130,6 +147,9 @@ def singlepoint(calc, previous):
         The calculator, at the geometry to compute.
     previous : tblite.interface.Result or None
         The previous geometry's result, to start from.
+    copy : bool
+        Leave ``previous`` as it is and return a new result (for starting several
+        SCFs from the same one); otherwise ``previous`` is updated in place.
 
     Returns
     -------
@@ -137,7 +157,7 @@ def singlepoint(calc, previous):
         The result, or None if no attempt converged.
     """
     try:
-        return calc.singlepoint(res=previous, copy=False)
+        return calc.singlepoint(res=previous, copy=copy)
     except RuntimeError as e:  # TBLiteRuntimeError, e.g. "SCF not converged"
         logger.warning("SCF failed (%s); retrying from a fresh start.", e)
     result = None
@@ -169,6 +189,59 @@ def singlepoint(calc, previous):
         calc.set("mixer-damping", damping)
         calc.set("guess", guess)
     return result
+
+
+#: The default displacement for <FD_HESSIAN, bohr (as seamm_exec's)
+FD_DELTA = 0.01
+
+
+def fd_hessian(calc, x0, reference, delta=FD_DELTA, lattice=None):
+    """The central-difference Hessian of the gradient, in the engine.
+
+    Each displaced point's SCF starts from the reference structure's result, so
+    the Hessian does not depend on the order of the points (as the driver's
+    finite differences over MDI start each from the reference orbitals, SEAMM job
+    6074). The calculator is left at the reference structure.
+
+    Parameters
+    ----------
+    calc : tblite.interface.Calculator
+    x0 : numpy.ndarray (3N,)
+        The reference coordinates, bohr.
+    reference : tblite.interface.Result
+        The converged result at ``x0``; not changed.
+    delta : float
+        The displacement, bohr.
+    lattice : numpy.ndarray (3, 3) or None
+
+    Returns
+    -------
+    (numpy.ndarray (3N, 3N), numpy.ndarray (6N,))
+        The symmetrized Hessian (hartree/bohr^2), NaN in the columns of a point
+        whose SCF did not converge; and the points' energies (hartree, NaN if not
+        converged), in the order (atom-coordinate j, +), (j, -).
+    """
+    x0 = np.asarray(x0, dtype=float).ravel()
+    n = x0.size
+    hessian = np.zeros((n, n))
+    energies = np.full(2 * n, np.nan)
+    try:
+        for j in range(n):
+            gradients = []
+            for k, sign in enumerate((1.0, -1.0)):
+                x = x0.copy()
+                x[j] += sign * delta
+                calc.update(positions=x.reshape(-1, 3), lattice=lattice)
+                result = singlepoint(calc, reference, copy=True)
+                if result is None:
+                    gradients.append(np.full(n, np.nan))
+                    continue
+                energies[2 * j + k] = result.get("energy")
+                gradients.append(np.asarray(result.get("gradient")).ravel())
+            hessian[:, j] = (gradients[0] - gradients[1]) / (2.0 * delta)
+    finally:
+        calc.update(positions=x0.reshape(-1, 3), lattice=lattice)
+    return 0.5 * (hessian + hessian.T), energies
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +284,9 @@ def main():
         "<STRESS",  # driver requests stress (Hartree/Bohr^3)
         "<FINGERPRINT_LENGTH",  # the settings record's length (seamm_mdi)
         "<FINGERPRINT",  # the settings record, JSON
+        ">FD_DELTA",  # the displacement for <FD_HESSIAN, bohr (seamm_mdi)
+        "<FD_HESSIAN",  # finite-difference Hessian of the gradient (seamm_mdi)
+        "<FD_ENERGIES",  # the energies of its displaced points (seamm_mdi)
         "EXIT",  # driver signals end of simulation
     ]:
         mdi.MDI_Register_command("@DEFAULT", _cmd)
@@ -232,6 +308,8 @@ def main():
     result = None
     recompute = True
     n_failed = 0
+    fd_delta = FD_DELTA
+    fd_energies = None
 
     def build_calculator():
         """Construct the tblite Calculator from the handshake data (once)."""
@@ -358,6 +436,40 @@ def main():
                     volume = abs(np.linalg.det(cell_flat.reshape(3, 3)))  # Bohr^3
                     stress = -virial / volume
                 mdi.MDI_Send(np.ravel(stress), 9, mdi.MDI_DOUBLE, comm)
+
+        elif command == ">FD_DELTA":
+            raw = mdi.MDI_Recv(1, mdi.MDI_DOUBLE, comm)
+            fd_delta = float(np.asarray(raw).flat[0])
+
+        elif command == "<FD_HESSIAN":
+            if recompute or calc is None:
+                compute()
+                recompute = False
+            n3 = 3 * natoms
+            if result is None:
+                hessian = np.full((n3, n3), np.nan)
+                fd_energies = np.full(2 * n3, np.nan)
+            else:
+                lattice = cell_flat.reshape(3, 3) if is_periodic else None
+                hessian, fd_energies = fd_hessian(
+                    calc, coords_bohr, result, fd_delta, lattice=lattice
+                )
+                logger.info(
+                    "Finite-difference Hessian: %d points, delta %g bohr%s.",
+                    2 * n3,
+                    fd_delta,
+                    (
+                        f", {int(np.isnan(fd_energies).sum())} not converged"
+                        if np.isnan(fd_energies).any()
+                        else ""
+                    ),
+                )
+            mdi.MDI_Send(hessian.ravel(), n3 * n3, mdi.MDI_DOUBLE, comm)
+
+        elif command == "<FD_ENERGIES":
+            n6 = 6 * natoms
+            values = np.full(n6, np.nan) if fd_energies is None else fd_energies
+            mdi.MDI_Send(values, n6, mdi.MDI_DOUBLE, comm)
 
         elif command in ("<FINGERPRINT_LENGTH", "<FINGERPRINT"):
             # The settings of the last calculation, as JSON {"energy": record,

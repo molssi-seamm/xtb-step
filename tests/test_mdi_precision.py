@@ -64,3 +64,18 @@ def test_environment_files():
         and "tblite" not in xtb.split("dependencies:")[1].split("#")[0]
     )
     assert "tblite-python=0.5.0" in tblite and "pymdi" in tblite
+
+
+def test_threads_on_the_command_line(monkeypatch):
+    """With the atom count, the engine's OpenMP/MKL threads are set, and OpenBLAS
+    on one thread: a pthreads OpenBLAS inside tblite's OpenMP threads made
+    3-thread gradients 20x slower on a 4-core allocation (2026-12-21)."""
+    monkeypatch.setattr(
+        "xtb_step.substep.xtb_thread_count", lambda n_atoms: 3, raising=True
+    )
+    argv = _argv(monkeypatch, n_atoms=63)
+    assert argv[:3] == [
+        "OMP_NUM_THREADS=3",
+        "MKL_NUM_THREADS=3",
+        "OPENBLAS_NUM_THREADS=1",
+    ]

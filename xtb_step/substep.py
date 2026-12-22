@@ -414,9 +414,16 @@ class Substep(seamm.Node):
                 )
             except Exception:
                 n_threads = 1
+            # OpenBLAS on one thread: xtb's OpenMP threads are the parallelism, and
+            # a pthreads OpenBLAS inside them oversubscribes the cores (3-thread
+            # GFN2 gradients 20x slower on a 4-core Slurm allocation, 2026-12-21).
+            # A 1 GB stack per OpenMP thread, as xtb's documentation asks: with the
+            # default, 4 threads crashed at 648 atoms (tblite, 2026-12-21).
             env = {
                 "OMP_NUM_THREADS": str(n_threads),
                 "MKL_NUM_THREADS": str(n_threads),
+                "OPENBLAS_NUM_THREADS": "1",
+                "OMP_STACKSIZE": "1G",
             }
 
         executor = self.parent.flowchart.executor
