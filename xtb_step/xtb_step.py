@@ -288,7 +288,8 @@ class xTBStep(object):
             Number of atoms, used to size the engine's OpenMP/MKL threads from
             the ``[xtb-step]`` section of ``seamm.ini`` (atoms-per-core /
             ncores). If given, ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS`` are set
-            on the engine's command line, overriding any inherited cap.
+            on the engine's command line, overriding any inherited cap, and
+            ``OPENBLAS_NUM_THREADS=1``.
         engine_name : str
             The MDI ``-name`` for the engine (default "TBLITE").
         extra_args : list of str, optional
@@ -365,7 +366,14 @@ class xTBStep(object):
             from .substep import xtb_thread_count
 
             n = xtb_thread_count(n_atoms)
-            argv = [f"OMP_NUM_THREADS={n}", f"MKL_NUM_THREADS={n}", *argv]
+            # OpenBLAS on one thread: tblite's OpenMP threads are the parallelism
+            # (see the engine's notes: 20x slower otherwise on a 4-core allocation)
+            argv = [
+                f"OMP_NUM_THREADS={n}",
+                f"MKL_NUM_THREADS={n}",
+                "OPENBLAS_NUM_THREADS=1",
+                *argv,
+            ]
 
         return argv
 
