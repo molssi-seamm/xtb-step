@@ -2,6 +2,21 @@
 History
 =======
 
+2026.12.22 -- Faster MDI engine: Hessians, threads and TCP_NODELAY
+    * The tblite MDI engine computes a finite-difference Hessian itself (<FD_HESSIAN),
+      starting every displaced point from the reference SCF, rather than the driver
+      sending each point over MDI. An optimizer's cheap GFN2-xTB Hessian of a 63-atom
+      molecule took 222 s on ARC Owl and now takes 8.6 s. Needs seamm-mdi and
+      seamm-exec 2026.12.22 to be used; older drivers work as before.
+    * Bugfix: xTB was very slow with 3 or more threads. The seamm-tblite environment's
+      OpenBLAS started its own threads alongside OpenMP's, which made each gradient
+      about 20 times slower. OPENBLAS_NUM_THREADS is now 1 for the engine and for
+      ordinary xTB runs.
+    * Bugfix: threaded tblite crashed (segmentation fault) for large systems, ~650
+      atoms, in the default OpenMP stack; OMP_STACKSIZE is now 1G.
+    * The engine sets TCP_NODELAY on its connection to SEAMM: with seamm-mdi's
+      setting, an MDI round trip on Linux drops from ~82 ms to 0.04 ms.
+
 2026.11.26 -- Bugfix: the tblite MDI engine ignored SEAMM's conda wrapper
     * The engine was launched with the conda named in xtb.ini, while SEAMM's local
       executor prefers CONDA_EXE. On clusters CONDA_EXE is SEAMM's wrapper that unpacks
